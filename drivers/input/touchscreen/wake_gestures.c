@@ -54,8 +54,10 @@
 #define SWEEP_X_FINAL           1500
 #define SWEEP_Y_START		2000
 #define SWEEP_Y_NEXT            200
-#define DT2W_FEATHER		150
-#define DT2W_TIME 		500
+/* UN1CA_DT2W_TAP_WINDOW: ~1 cm per axis on the 4096x4096 grid (68x140 mm), 800 ms. */
+#define DT2W_FEATHER_X		600
+#define DT2W_FEATHER_Y		300
+#define DT2W_TIME 		800
 
 /* Wake Gestures */
 #define SWEEP_TIMEOUT		300
@@ -103,6 +105,7 @@ static int vib_strength = VIB_STRENGTH;
 
 static struct input_dev * wake_dev;
 static DEFINE_MUTEX(pwrkeyworklock);
+static unsigned int wake_keycode = KEY_POWER;
 static struct workqueue_struct *s2w_input_wq;
 static struct workqueue_struct *dt2w_input_wq;
 static struct work_struct s2w_input_work;
@@ -130,13 +133,15 @@ static void report_gesture(int gest)
 
 /* PowerKey work func */
 static void wake_presspwr(struct work_struct * wake_presspwr_work) {
+	unsigned int keycode;
 	if (!mutex_trylock(&pwrkeyworklock))
 		return;
 
-	input_event(wake_dev, EV_KEY, KEY_POWER, 1);
+	keycode = READ_ONCE(wake_keycode);
+	input_event(wake_dev, EV_KEY, keycode, 1);
 	input_event(wake_dev, EV_SYN, 0, 0);
 	msleep(WG_PWRKEY_DUR);
-	input_event(wake_dev, EV_KEY, KEY_POWER, 0);
+	input_event(wake_dev, EV_KEY, keycode, 0);
 	input_event(wake_dev, EV_SYN, 0, 0);
 	msleep(WG_PWRKEY_DUR);
 	mutex_unlock(&pwrkeyworklock);
@@ -155,6 +160,8 @@ static void wake_pwrtrigger(void) {
 	if (pwrtrigger_time[0] - pwrtrigger_time[1] < TRIGGER_TIMEOUT)
 		return;
 
+	/* Capture wake intent before asynchronous work; KEY_WAKEUP never sleeps. */
+	WRITE_ONCE(wake_keycode, is_suspended() ? KEY_WAKEUP : KEY_POWER);
 	schedule_work(&wake_presspwr_work);
 
         return;
@@ -205,8 +212,8 @@ static void detect_doubletap2wake(int x, int y, bool st)
 		if (touch_nr == 0) {
 			new_touch(x, y);
 		} else {
-			if ((calc_feather(x, x_pre) < DT2W_FEATHER) &&
-			    (calc_feather(y, y_pre) < DT2W_FEATHER) &&
+			if ((calc_feather(x, x_pre) < DT2W_FEATHER_X) &&
+			    (calc_feather(y, y_pre) < DT2W_FEATHER_Y) &&
 			    ((ktime_to_ms(ktime_get())-tap_time_pre) < DT2W_TIME))
 				touch_nr++;
 			else {
@@ -438,7 +445,9 @@ static void dt2w_input_callback(struct work_struct *unused)
 static void wg_input_event(struct input_handle *handle, unsigned int type,
 				unsigned int code, int value)
 {
-	if (is_suspended() && code == ABS_MT_POSITION_X) {
+	/* UN1CA_DT2W_TAP_COORDS: sec_ts adds the 5000 offset to MOVE reports only;
+	 * PRESS reports carry the real X. Undo it only where it was added. */
+	if (is_suspended() && code == ABS_MT_POSITION_X && value >= 5000) {
 		value -= 5000;
 	}
 	
@@ -713,6 +722,7 @@ static int __init wake_gestures_init(void)
 	}
 
 	input_set_capability(wake_dev, EV_KEY, KEY_POWER);
+	input_set_capability(wake_dev, EV_KEY, KEY_WAKEUP);
 	wake_dev->name = "wg_pwrkey";
 	wake_dev->phys = "wg_pwrkey/input0";
 

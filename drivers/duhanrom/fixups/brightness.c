@@ -37,20 +37,31 @@ static int __init parse_new_brightness_cmdline(char *str)
 }
 early_param("new_brightness", parse_new_brightness_cmdline);
 
-int get_fixed_brightness(int brightness)
+/*
+ * UN1CA_BRIGHTNESS_PANEL_MAX: the AIDL HAL sends 0..(panel max / 100); with
+ * extra brightness on One UI 8 that is up to 448 on the S9+ (max 44800).
+ * A fixed 420 cut-off passed 421..448 through unscaled (447/44800 = black).
+ * Scale every value that fits the panel after scaling; larger values are
+ * already raw (e.g. the 12800 boot animation level).
+ */
+int get_fixed_brightness_max(int brightness, int max_brightness)
 {
-	/*
-	 * In AIDL / new mode (OneUI 7, OneUI 8 and above):
-	 * Userspace HAL sends values in 0-255 (or up to 420 for HBM).
-	 * If value is <= 420, scale it up by 100 to match the 0-25500 panel range.
-	 * If value is > 420, it is already in legacy/raw scale (e.g. bootanim 12800),
-	 * so leave it untouched.
-	 */
 	if (aidl_brightness == 1) {
-		if (brightness > 0 && brightness <= 420)
+		int ui_max = max_brightness / 100;
+
+		if (ui_max < 420)
+			ui_max = 420;
+
+		if (brightness > 0 && brightness <= ui_max)
 			return brightness * 100;
 	}
 
 	return brightness;
+}
+EXPORT_SYMBOL_GPL(get_fixed_brightness_max);
+
+int get_fixed_brightness(int brightness)
+{
+	return get_fixed_brightness_max(brightness, 0);
 }
 EXPORT_SYMBOL_GPL(get_fixed_brightness);

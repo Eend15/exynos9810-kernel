@@ -16,9 +16,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # Main Dir
-CR_DIR=$(pwd)
+CR_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 # Compiler Dir
-CR_TC=../compiler
+CR_TC=$CR_DIR/../compiler
 # Target ARCH
 CR_ARCH=arm64
 # Define proper arch and dir for dts files
@@ -43,12 +43,14 @@ CR_DEFCONFIG=$CR_DIR/arch/$CR_ARCH/configs
 CR_VERSION=V1.14
 CR_NAME=DS-ACK
 # Thread count
-CR_JOBS=$(nproc --all)
+CR_JOBS=${DS_ACK_JOBS:-6}
 # Target Android version
 CR_ANDROID=q
 CR_PLATFORM=13.0.0
 # Current Date
-CR_DATE=$(date +%d.%m.%Y)
+CR_DATE=${DS_ACK_BUILD_DATE:-$(date +%d.%m.%Y)}
+CR_ZIP_SUFFIX=${DS_ACK_ZIP_SUFFIX:-}
+CR_ZIP_NAME=${DS_ACK_ZIP_NAME:-}
 # General init
 export KSU_MANUAL_HOOK=y
 export CONFIG_KSU_MANUAL_HOOK=y
@@ -109,7 +111,7 @@ CR_CLANG=$CR_TC/clang-18.0.1-r522817
 fi
 if [ $CR_COMPILER = "4" ]; then
 CR_CLANG_URL=https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r547379.tar.gz
-CR_CLANG=$CR_TC/clang-20.0.0-r547379
+CR_CLANG=${DS_ACK_TOOLCHAIN:-$CR_TC/clang-20.0.0-r547379}
 fi
 if [ $CR_COMPILER = "5" ]; then
 CR_CLANG_URL=https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/05012024/neutron-clang-05012024.tar.zst
@@ -180,7 +182,7 @@ else
 fi
 
 # Clang Features (18 and higher)
-if [ $CR_COMPILER -ge 3 ]; then
+if [ "$CR_COMPILER" -ge 3 ] && [ "$CR_COMPILER" -le 7 ]; then
 export CONFIG_THINLTO=y
 export CONFIG_UNIFIEDLTO=y
 export CONFIG_LLVM_MLGO_REGISTER=y
@@ -188,7 +190,7 @@ export CONFIG_LLVM_POLLY=y
 export CONFIG_LLVM_DFA_JUMP_THREAD=y
 fi
 
-export PATH=$CR_CLANG/bin:$CR_CLANG/lib:${PATH}
+export PATH="$CR_CLANG/bin:$CR_CLANG/lib:${PATH}"
 export CC=$CR_CLANG/bin/clang
 export REAL_CC=$CR_CLANG/bin/clang
 export LD=$CR_CLANG/bin/ld.lld
@@ -308,6 +310,15 @@ BUILD_GENERATE_CONFIG()
   # Apollo Custom defconfig
   echo " Apollo	- $CR_CONFIG_APOLLO "
   cat $CR_DEFCONFIG/$CR_CONFIG_APOLLO >> $CR_DEFCONFIG/tmp_defconfig
+  # DS-ACK devices boot system, vendor and odm from compressed EROFS.
+  for config_option in EROFS_FS EROFS_FS_XATTR EROFS_FS_POSIX_ACL EROFS_FS_SECURITY EROFS_FS_ZIP RD_LZ4 DUHANROM_BRIGHTNESS; do
+    if ! grep -q "^CONFIG_${config_option}=y$" $CR_DEFCONFIG/tmp_defconfig; then
+      sed -i -E "s/^# CONFIG_${config_option} is not set$/CONFIG_${config_option}=y/; s/^CONFIG_${config_option}=.*/CONFIG_${config_option}=y/" $CR_DEFCONFIG/tmp_defconfig
+      if ! grep -q "^CONFIG_${config_option}=y$" $CR_DEFCONFIG/tmp_defconfig; then
+        echo "CONFIG_${config_option}=y" >> $CR_DEFCONFIG/tmp_defconfig
+      fi
+    fi
+  done
   # Selinux Never Enforce all targets
   if [ $CR_SELINUX = "1" ]; then
     echo " Building SELinux Permissive Kernel"
@@ -324,6 +335,7 @@ BUILD_GENERATE_CONFIG()
     zver=$zver-KernelSU
   else
     echo "# CONFIG_KSU is not set" >> $CR_DEFCONFIG/tmp_defconfig
+    echo "# CONFIG_KSU_SUSFS is not set" >> $CR_DEFCONFIG/tmp_defconfig
   fi
   echo " $CR_VARIANT config generated "
   echo " "
@@ -383,13 +395,18 @@ BUILD_ZIMAGE()
 	echo "Building zImage for $CR_VARIANT"
 	export LOCALVERSION=-$CR_IMAGE_NAME
 	echo "Make $CR_CONFIG"
-	$compile $CR_CONFIG
+	if ! $compile "$CR_CONFIG"; then
+		echo "ERROR: failed to generate $CR_VARIANT config"
+		return 1
+	fi
 	echo "Make Kernel with $CR_COMPILER_ARG"
-	$compile -j$CR_JOBS
-	if [ ! -e $CR_KERNEL ]; then
-	exit 0;
-	echo "Image Failed to Compile"
-	echo " Abort "
+	if ! $compile -j"$CR_JOBS"; then
+		echo "ERROR: $CR_VARIANT kernel compilation failed"
+		return 1
+	fi
+	if [ ! -s "$CR_KERNEL" ]; then
+		echo "ERROR: kernel Image was not produced for $CR_VARIANT"
+		return 1
 	fi
 	du -k "$CR_KERNEL" | cut -f1 >sizT
 	sizT=$(head -n 1 sizT)
@@ -405,13 +422,14 @@ BUILD_DTB()
 	echo " "
 	echo "Checking DTB for $CR_VARIANT"
 	# This source does compiles dtbs while doing Image
-	if [ ! -e $CR_DTB ]; then
-        exit 0;
-        echo "DTB Failed to Compile"
-        echo " Abort "
+	if [ ! -s "$CR_DTB" ]; then
+		echo "ERROR: DTB was not produced for $CR_VARIANT"
+		return 1
 	else
         echo "DTB Compiled at $CR_DTB"
 	fi
+	python3 "$CR_DIR/tools/normalize_dtb.py" "$CR_DTB" "$CR_VARIANT" || return 1
+	python3 "$CR_DIR/tools/validate_dtb.py" "$CR_DTB" "$CR_VARIANT" || return 1
 	rm -rf $CR_DTS/.*.tmp
 	rm -rf $CR_DTS/.*.cmd
 	rm -rf $CR_DTS/*.dtb
@@ -434,11 +452,13 @@ PACK_BOOT_IMG()
 	mv $CR_KERNEL $CR_AIK/split_img/boot.img-zImage
 	mv $CR_DTB $CR_AIK/split_img/boot.img-dtb
 	# Create boot.img
-	$CR_AIK/repackimg.sh
-	if [ ! -e $CR_AIK/image-new.img ]; then
-        exit 0;
-        echo "Boot Image Failed to pack"
-        echo " Abort "
+	if ! $CR_AIK/repackimg.sh; then
+		echo "ERROR: boot image repack failed for $CR_VARIANT"
+		return 1
+	fi
+	if [ ! -s "$CR_AIK/image-new.img" ]; then
+		echo "ERROR: boot image was not produced for $CR_VARIANT"
+		return 1
 	fi
 	# Remove red warning at boot
 	echo -n "SEANDROIDENFORCE" >> $CR_AIK/image-new.img
@@ -509,19 +529,19 @@ BUILD()
 		export "CONFIG_MACH_EXYNOS9810_CROWNLTE_KOR=y"
 	fi	
 	CR_CONFIG=$CR_CONFIG_9810
-	BUILD_COMPILER
-	BUILD_CLEAN
-	BUILD_IMAGE_NAME
-	BUILD_GENERATE_CONFIG
+	BUILD_COMPILER || return 1
+	BUILD_CLEAN || return 1
+	BUILD_IMAGE_NAME || return 1
+	BUILD_GENERATE_CONFIG || return 1
 	# Print build options
 	BUILD_OPTIONS
-	BUILD_ZIMAGE
-	BUILD_DTB
+	BUILD_ZIMAGE || return 1
+	BUILD_DTB || return 1
 	if [ "$CR_MKZIP" = "y" ]; then # Allow Zip Package for mass compile only
 	echo " Start Build ZIP Process "
-	PACK_KERNEL_ZIP
+	PACK_KERNEL_ZIP || return 1
 	else
-	PACK_BOOT_IMG
+	PACK_BOOT_IMG || return 1
 	BUILD_OUT
 	fi
 }
@@ -531,23 +551,53 @@ BUILD_ALL(){
 echo "----------------------------------------------"
 echo " Compiling ALL targets "
 CR_TARGET=1
-BUILD
+BUILD || return 1
 export -n "CONFIG_MACH_EXYNOS9810_STARLTE_EUR_OPEN"
 CR_TARGET=2
-BUILD
+BUILD || return 1
 export -n "CONFIG_MACH_EXYNOS9810_STAR2LTE_EUR_OPEN"
 CR_TARGET=3
-BUILD
+BUILD || return 1
 export -n "CONFIG_MACH_EXYNOS9810_CROWNLTE_EUR_OPEN"
 CR_TARGET=4
-BUILD
+BUILD || return 1
 export -n "CONFIG_MACH_EXYNOS9810_STARLTE_KOR"
 CR_TARGET=5
-BUILD
+BUILD || return 1
 export -n "CONFIG_MACH_EXYNOS9810_STAR2LTE_KOR"
 CR_TARGET=6
-BUILD
+BUILD || return 1
 export -n "CONFIG_MACH_EXYNOS9810_CROWNLTE_KOR"
+}
+
+# Reproducible DS-ACK EROFS release build.
+BUILD_EROFS_RELEASE(){
+echo "----------------------------------------------"
+echo " $CR_NAME $CR_VERSION EROFS release build "
+echo "----------------------------------------------"
+
+CR_DATE=${DS_ACK_BUILD_DATE:-08.05.2026}
+CR_COMPILER=${DS_ACK_COMPILER:-4}
+CR_MKZIP=y
+CR_CLEAN=${DS_ACK_CLEAN:-n}
+CR_KSU=y
+CR_ZIP_SUFFIX=
+
+if [ ! -x "${DS_ACK_TOOLCHAIN:-$CR_TC/clang-20.0.0-r547379}/bin/clang" ]; then
+	echo "Missing Google Clang 20 at ${DS_ACK_TOOLCHAIN:-$CR_TC/clang-20.0.0-r547379}"
+	echo "Install the compiler there before using --erofs-release."
+	return 1
+fi
+
+CR_SELINUX=2
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Enforcing-KernelSU-OneUI7-erofs-dtb
+echo "Building enforcing KernelSU profile"
+BUILD_ALL || return 1
+
+CR_SELINUX=1
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Permissive-KernelSU-OneUI7-erofs-dtb
+echo "Building permissive KernelSU profile"
+BUILD_ALL || return 1
 }
 
 # Preconfigured Debug build
@@ -582,6 +632,9 @@ echo "----------------------------------------------"
 
 CR_MKZIP="y"
 CR_CLEAN="n"
+CR_COMPILER=${DS_ACK_COMPILER:-${CR_COMPILER:-8}}
+CR_DATE=${DS_ACK_BUILD_DATE:-08.05.2026}
+CR_ZIP_SUFFIX=
 
 echo "=== [0/4] Initial Workspace Cleanup ==="
 rm -r -f $CR_DTB
@@ -591,34 +644,54 @@ rm -rf $CR_DTS/.*.cmd
 rm -rf $CR_DTS/*.dtb
 rm -rf $CR_DIR/.config
 rm -rf $CR_DIR/.version
-rm -rf out/
+# rm -rf out/
 rm -rf $CR_OUTZIP
 echo " Cleanup done. Starting fast incremental builds..."
 echo "----------------------------------------------"
 
 # 1. Enforcing, No KSU
-echo "=== [1/4] Building Enforcing - No KSU ==="
-CR_SELINUX=2
-CR_KSU="n"
-BUILD_ALL
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Enforcing-OneUI7-ext4-dtb
+if [ -f "$CR_PRODUCT/$CR_ZIP_NAME.zip" ]; then
+    echo "=== [1/4] Skipping Enforcing - No KSU (Already built: $CR_ZIP_NAME.zip) ==="
+else
+    echo "=== [1/4] Building Enforcing - No KSU ==="
+    CR_SELINUX=2
+    CR_KSU="n"
+    BUILD_ALL || exit 1
+fi
 
 # 2. Enforcing, KSU
-echo "=== [2/4] Building Enforcing - KernelSU ==="
-CR_SELINUX=2
-CR_KSU="y"
-BUILD_ALL
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Enforcing-KernelSU-OneUI7-ext4-dtb
+if [ -f "$CR_PRODUCT/$CR_ZIP_NAME.zip" ]; then
+    echo "=== [2/4] Skipping Enforcing - KernelSU (Already built: $CR_ZIP_NAME.zip) ==="
+else
+    echo "=== [2/4] Building Enforcing - KernelSU ==="
+    CR_SELINUX=2
+    CR_KSU="y"
+    BUILD_ALL || exit 1
+fi
 
 # 3. Permissive, No KSU
-echo "=== [3/4] Building Permissive - No KSU ==="
-CR_SELINUX=1
-CR_KSU="n"
-BUILD_ALL
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Permissive-OneUI7-ext4-dtb
+if [ -f "$CR_PRODUCT/$CR_ZIP_NAME.zip" ]; then
+    echo "=== [3/4] Skipping Permissive - No KSU (Already built: $CR_ZIP_NAME.zip) ==="
+else
+    echo "=== [3/4] Building Permissive - No KSU ==="
+    CR_SELINUX=1
+    CR_KSU="n"
+    BUILD_ALL || exit 1
+fi
 
 # 4. Permissive, KSU
-echo "=== [4/4] Building Permissive - KernelSU ==="
-CR_SELINUX=1
-CR_KSU="y"
-BUILD_ALL
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Permissive-KernelSU-OneUI7-ext4-dtb
+if [ -f "$CR_PRODUCT/$CR_ZIP_NAME.zip" ]; then
+    echo "=== [4/4] Skipping Permissive - KernelSU (Already built: $CR_ZIP_NAME.zip) ==="
+else
+    echo "=== [4/4] Building Permissive - KernelSU ==="
+    CR_SELINUX=1
+    CR_KSU="y"
+    BUILD_ALL || exit 1
+fi
 
 echo "----------------------------------------------"
 echo " GitHub Release Builds Completed Successfully! "
@@ -662,15 +735,15 @@ if [ "$CR_TARGET" = "1" ]; then # Always must run ONCE during BUILD_ALL otherwis
 	echo " Clean Out directory "
 	echo " "
 	rm -rf $CR_OUTZIP
+	mkdir -p $CR_OUT $CR_PRODUCT
 	cp -r $CR_ZIP $CR_OUTZIP
 	echo " "
 	echo " Copying $CR_BASE_KERNEL "
 	echo " Copying $CR_BASE_DTB "
 	echo " "
-	if [ ! -e $CR_KERNEL ] || [ ! -e $CR_DTB ]; then
-        exit 0;
-        echo " Kernel not found!"
-        echo " Abort "
+	if [ ! -s "$CR_KERNEL" ] || [ ! -s "$CR_DTB" ]; then
+		echo "ERROR: base kernel or DTB is missing"
+		return 1
 	else
         cp $CR_KERNEL $CR_BASE_KERNEL
         cp $CR_DTB $CR_BASE_DTB
@@ -684,40 +757,49 @@ if [ ! "$CR_TARGET" = "1" ]; then # Generate patch files for non starlte kernels
 	echo " Generating Patch kernel for $CR_VARIANT "
 	echo " "
 	if [ ! -e $CR_KERNEL ] || [ ! -e $CR_DTB ]; then
-        echo " Kernel not found! "
-        echo " Abort "
-        exit 0;
+		echo "ERROR: kernel or DTB is missing for $CR_VARIANT"
+		return 1
 	else
-		bsdiff $CR_BASE_KERNEL $CR_KERNEL $CR_OUTZIP/floyd/$CR_VARIANT-kernel
+		bsdiff $CR_BASE_KERNEL $CR_KERNEL $CR_OUTZIP/floyd/$CR_VARIANT-kernel || return 1
 		if [ ! -e $CR_OUTZIP/floyd/$CR_VARIANT-kernel ]; then
 			echo "ERROR: bsdiff $CR_BASE_KERNEL $CR_KERNEL $CR_OUTZIP/floyd/$CR_VARIANT-kernel Failed!"
-			exit 0;
+			return 1
 		fi
-		bsdiff $CR_BASE_DTB $CR_DTB $CR_OUTZIP/floyd/$CR_VARIANT-dtb
-		if [ ! -e $CR_OUTZIP/floyd/$CR_VARIANT-kernel ]; then
-			echo "ERROR: bsdiff $CR_BASE_KERNEL $CR_DTB $CR_OUTZIP/floyd/$CR_VARIANT-dtb Failed!"
-			exit 0;
+		bsdiff $CR_BASE_DTB $CR_DTB $CR_OUTZIP/floyd/$CR_VARIANT-dtb || return 1
+		if [ ! -e $CR_OUTZIP/floyd/$CR_VARIANT-dtb ]; then
+			echo "ERROR: bsdiff $CR_BASE_DTB $CR_DTB $CR_OUTZIP/floyd/$CR_VARIANT-dtb Failed!"
+			return 1
 		fi
 	fi
 fi
 if [ "$CR_TARGET" = "6" ]; then # Final kernel build
 	echo " Generating ZIP Package for $CR_NAME-$CR_VERSION-$CR_DATE"
 	sed -i "s/fkv/$zver/g" $CR_OUTZIP/META-INF/com/google/android/update-binary
-	cd $CR_OUTZIP && zip -r $CR_PRODUCT/$zver.zip * && cd $CR_DIR
-	du -k "$CR_PRODUCT/$zver.zip" | cut -f1 >sizdz
+	zip_name=${CR_ZIP_NAME:-$zver$CR_ZIP_SUFFIX}
+	rm -f "$CR_PRODUCT/$zip_name.zip"
+	(cd "$CR_OUTZIP" && zip -q -r "$CR_PRODUCT/$zip_name.zip" *) || return 1
+	du -k "$CR_PRODUCT/$zip_name.zip" | cut -f1 >sizdz
 	sizdz=$(head -n 1 sizdz)
 	rm -rf sizdz
 	echo " "
 	echo "----------------------------------------------"
 	echo "$CR_NAME kernel build finished."
 	echo "Compiled Package Size = $sizdz Kb"
-	echo "$zver.zip Ready"
+	echo "$zip_name.zip Ready"
 	echo "Press Any key to end the script"
 	echo "----------------------------------------------"
 fi
 }
 
 # Main Menu
+if [ "$1" = "--all-releases" ]; then
+BUILD_GITHUB_RELEASE
+exit $?
+fi
+if [ "$1" = "--erofs-release" ]; then
+BUILD_EROFS_RELEASE
+exit $?
+fi
 clear
 echo "----------------------------------------------"
 echo "$CR_NAME $CR_VERSION Build Script $CR_DATE"

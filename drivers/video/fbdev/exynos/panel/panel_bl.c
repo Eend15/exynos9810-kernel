@@ -773,7 +773,7 @@ static int panel_set_brightness(struct backlight_device *bd)
 	struct panel_device *panel = to_panel_device(panel_bl);
 
 #ifdef CONFIG_DUHANROM_BRIGHTNESS
-	brightness = get_fixed_brightness(brightness);
+	brightness = get_fixed_brightness_max(brightness, get_max_brightness(panel_bl));
 #endif
 
 	mutex_lock(&panel_bl->lock);
