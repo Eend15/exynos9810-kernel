@@ -43,6 +43,12 @@ early_param("new_brightness", parse_new_brightness_cmdline);
  * A fixed 420 cut-off passed 421..448 through unscaled (447/44800 = black).
  * Scale every value that fits the panel after scaling; larger values are
  * already raw (e.g. the 12800 boot animation level).
+ *
+ * Auto brightness in direct sunlight asks for HBM levels just above the UI
+ * maximum (e.g. 449..600 on the S9+). Passed through unscaled those are
+ * ~1% of the panel range, so the screen went almost black outdoors. Treat
+ * anything up to twice the UI maximum as a UI value and clamp it to the
+ * panel maximum; only values beyond that are raw panel levels.
  */
 int get_fixed_brightness_max(int brightness, int max_brightness)
 {
@@ -54,6 +60,9 @@ int get_fixed_brightness_max(int brightness, int max_brightness)
 
 		if (brightness > 0 && brightness <= ui_max)
 			return brightness * 100;
+
+		if (brightness > ui_max && brightness < ui_max * 2)
+			return max_brightness > 0 ? max_brightness : ui_max * 100;
 	}
 
 	return brightness;
