@@ -44,6 +44,7 @@
 #include <linux/blkdev.h>
 #include <linux/task_io_accounting_ops.h>
 #include <linux/tracehook.h>
+extern void un1ca_bootlog_flush_now(const char *tag);
 #include <linux/fs_struct.h>
 #include <linux/init_task.h>
 #include <linux/perf_event.h>
@@ -554,6 +555,7 @@ static struct task_struct *find_child_reaper(struct task_struct *father,
 
 	write_unlock_irq(&tasklist_lock);
 	if (unlikely(pid_ns == &init_pid_ns)) {
+		un1ca_bootlog_flush_now("init_exit");
 		panic("Attempted to kill init! exitcode=0x%08x\n",
 			father->signal->group_exit_code ?: father->exit_code);
 	}
@@ -920,6 +922,7 @@ do_group_exit(int exit_code)
 	if (current->pid == 1) {
 		pr_err("[%s] trap before init(1) group exit, exit_code:%d\n",
 			current->comm, exit_code);
+		un1ca_bootlog_flush_now("init_group_exit");
 		panic("Attempted to kill init task group! exitcode=0x%08x\n", exit_code);
 	}
 #endif
