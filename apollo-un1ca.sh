@@ -606,10 +606,57 @@ if [ ! -x "${DS_ACK_TOOLCHAIN:-$CR_TC/clang-20.0.0-r547379}/bin/clang" ]; then
 fi
 
 CR_SELINUX=2
-CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Enforcing-KernelSU-OneUI7-erofs-dtb
+# The DTS sources describe system/vendor/odm as ext4, so the compiled
+# package is the ext4 release. The EROFS release carries the same kernels;
+# only the fstab type in the base DTB differs. The other five models are
+# bsdiff patches against that base, so they inherit the change.
+CR_ZIP_NAME=$CR_NAME-$CR_VERSION-$CR_DATE-Enforcing-KernelSU-OneUI7-ext4-dtb
 echo "Building enforcing KernelSU profile"
 BUILD_ALL || return 1
+PACK_EROFS_DTB_ZIP "$CR_ZIP_NAME" \
+	"$CR_NAME-$CR_VERSION-$CR_DATE-Enforcing-KernelSU-OneUI7-erofs-dtb" || return 1
 
+}
+
+# Create the EROFS zip from a packed ext4 zip by switching the base DTB's
+# fstab type, then check every model's DTB in both zips.
+PACK_EROFS_DTB_ZIP(){
+local EXT4_ZIP="$CR_PRODUCT/$1.zip"
+local EROFS_ZIP="$CR_PRODUCT/$2.zip"
+local WORK
+local MODEL
+
+[ -f "$EXT4_ZIP" ] || { echo "ERROR: $EXT4_ZIP is missing"; return 1; }
+command -v bspatch >/dev/null || { echo "ERROR: bspatch is required to verify the DTBs"; return 1; }
+WORK=$(mktemp -d) || return 1
+
+echo " Generating EROFS ZIP Package $2"
+mkdir -p "$WORK/zip"
+unzip -q "$EXT4_ZIP" -d "$WORK/zip" || { rm -rf "$WORK"; return 1; }
+python3 "$CR_DIR/tools/set_dtb_fstab_type.py" "$WORK/zip/floyd/G960F-dtb" erofs 3 || { rm -rf "$WORK"; return 1; }
+rm -f "$EROFS_ZIP"
+(cd "$WORK/zip" && zip -q -r "$EROFS_ZIP" *) || { rm -rf "$WORK"; return 1; }
+
+for MODEL in G960F G960N G965F G965N N960F N960N; do
+	for KIND in ext4 erofs; do
+		local ZIP="$EXT4_ZIP"
+		[ "$KIND" = "erofs" ] && ZIP="$EROFS_ZIP"
+		unzip -p "$ZIP" floyd/G960F-dtb > "$WORK/base.dtb"
+		if [ "$MODEL" = "G960F" ]; then
+			cp "$WORK/base.dtb" "$WORK/model.dtb"
+		else
+			unzip -p "$ZIP" "floyd/$MODEL-dtb" > "$WORK/model.patch"
+			bspatch "$WORK/base.dtb" "$WORK/model.dtb" "$WORK/model.patch" || { rm -rf "$WORK"; return 1; }
+		fi
+		if ! python3 "$CR_DIR/tools/set_dtb_fstab_type.py" "$WORK/model.dtb" --check "$KIND" 3 >/dev/null; then
+			echo "ERROR: $MODEL DTB in the $KIND zip does not have a $KIND fstab"
+			rm -rf "$WORK"
+			return 1
+		fi
+	done
+done
+rm -rf "$WORK"
+echo "$2.zip Ready (fstab type checked for all six models)"
 }
 
 # Preconfigured Debug build
