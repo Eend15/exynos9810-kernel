@@ -755,6 +755,7 @@ struct panel_properties {
 	u32 adaptive_control;
 	u32 alpm_mode;
 	u32 cur_alpm_mode;
+	u32 lpm_ver;
 	s32 lpm_brightness;
 	u32 lpm_opr;
 	u32 cur_lpm_opr;

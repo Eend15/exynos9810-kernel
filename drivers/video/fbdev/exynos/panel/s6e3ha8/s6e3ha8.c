@@ -1347,6 +1347,15 @@ static int getidx_lpm_table(struct maptbl *tbl)
 	}
 
 	panel_bl = &panel->panel_bl;
+	/*
+	 * A version 0 LPM request picks a fixed AOD level from the mode, as
+	 * set_alpm_mode does. The AOD usually sends it before the panel enters
+	 * LPM, where set_alpm_mode skips it, so the AOD ran at the last display
+	 * brightness (60 nits) all night.
+	 */
+	if (props->lpm_ver == 0)
+		panel_bl->subdev[PANEL_BL_SUBDEV_TYPE_AOD].brightness =
+			(props->alpm_mode <= HLPM_LOW_BR) ? BRT(0) : BRT(94);
 	row = get_subdev_actual_brightness_index(panel_bl,
 			PANEL_BL_SUBDEV_TYPE_AOD,
 			panel_bl->subdev[PANEL_BL_SUBDEV_TYPE_AOD].brightness);

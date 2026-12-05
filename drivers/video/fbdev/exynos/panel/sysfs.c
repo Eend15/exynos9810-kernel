@@ -1647,6 +1647,9 @@ static int set_alpm_mode(struct panel_device *panel, int mode)
 #endif
 		mutex_lock(&panel->op_lock);
 		panel_data->props.alpm_mode = lpm_mode;
+#ifdef CONFIG_SUPPORT_AOD_BL
+		panel_data->props.lpm_ver = lpm_ver;
+#endif
 
 #ifndef CONFIG_SEC_FACTORY
 		if (panel->state.cur_state != PANEL_STATE_ALPM) {
