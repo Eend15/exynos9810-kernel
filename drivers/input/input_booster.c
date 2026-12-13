@@ -1,4 +1,5 @@
 #include <linux/input/input_booster.h>
+#include <linux/input/mt.h>
 #include <linux/random.h>
 #include <linux/spinlock.h>
 #include <linux/syscalls.h>
@@ -118,7 +119,7 @@ void trigger_input_booster(struct work_struct *work)
 		ib = find_release_ib(p_IbTrigger->dev_type, p_IbTrigger->key_id);
 
 		if (ib == NULL) {
-			pr_err("IB is null on release");
+			pr_booster("IB is null on release");
 			mutex_unlock(&trigger_ib_lock);
 			return;
 		}
@@ -475,6 +476,112 @@ unsigned int create_uniq_id(int type, int code, int slot)
 	//id1 | (id2 << num_bits_id1) | (id3 << (num_bits_id2 + num_bits_id1))
 	pr_booster("Create Key Id -> type(%d), code(%d), slot(%d)", type, code, slot);
 	return (type << (TYPE_BITS + CODE_BITS)) | (code << CODE_BITS) | slot;
+}
+
+/*
+ * Start and stop the boosters from the events evdev sees. This runs once per
+ * event packet, not once per reader, so the press count stays correct when
+ * several processes have the device open.
+ */
+static DEFINE_SPINLOCK(ib_event_lock);
+static const struct input_dev *ib_contact_dev[MAX_DEVICE_TYPE_NUM];
+
+static void ib_queue_trigger(const struct input_dev *dev, int dev_type,
+			     int key_id, int event_type)
+{
+	struct t_ib_trigger *trigger = &ib_trigger[trigger_cnt];
+
+	trigger_cnt = (trigger_cnt + 1) % MAX_IB_COUNT;
+
+	strlcpy(trigger->dev_name, dev->name ? dev->name : "",
+		sizeof(trigger->dev_name));
+	trigger->key_id = key_id;
+	trigger->event_type = event_type;
+	trigger->dev_type = dev_type;
+
+	queue_work(ev_unbound_wq, &trigger->ib_trigger_work);
+}
+
+static void ib_update_contact(const struct input_dev *dev, int dev_type, bool on)
+{
+	if (on && !ib_contact_dev[dev_type]) {
+		ib_contact_dev[dev_type] = dev;
+		ib_queue_trigger(dev, dev_type,
+				 create_uniq_id(EV_ABS, ABS_MT_TRACKING_ID, dev_type),
+				 BOOSTER_ON);
+	} else if (!on && ib_contact_dev[dev_type] == dev) {
+		ib_contact_dev[dev_type] = NULL;
+		ib_queue_trigger(dev, dev_type,
+				 create_uniq_id(EV_ABS, ABS_MT_TRACKING_ID, dev_type),
+				 BOOSTER_OFF);
+	}
+}
+
+static int ib_key_to_type(const struct input_dev *dev, unsigned int code)
+{
+	switch (code) {
+	case KEY_VOLUMEUP:
+	case KEY_VOLUMEDOWN:
+	case KEY_POWER:
+	case KEY_WINK:
+		return KEY;
+	case KEY_BACK:
+	case KEY_HOMEPAGE:
+	case KEY_RECENT:
+		return TOUCH_KEY;
+	case BTN_LEFT:
+	case BTN_RIGHT:
+	case BTN_MIDDLE:
+		return MOUSE;
+	case BTN_TOOL_PEN:
+		return HOVER;
+	case BTN_TOUCH:
+		/* Fingers are counted through the slots below. */
+		return test_bit(BTN_TOOL_PEN, dev->keybit) ? SPEN : NONE_TYPE_DEVICE;
+	default:
+		return NONE_TYPE_DEVICE;
+	}
+}
+
+void input_booster_events(const struct input_dev *dev,
+			  const struct input_value *vals, unsigned int count)
+{
+	const struct input_value *v;
+	bool contacts_changed = false;
+	unsigned long flags;
+	int dev_type, contacts = 0;
+	int i;
+
+	if (!ib_init_succeed)
+		return;
+
+	for (v = vals; v != vals + count; v++) {
+		if (v->type == EV_ABS && v->code == ABS_MT_TRACKING_ID) {
+			contacts_changed = true;
+		} else if (v->type == EV_KEY && v->value != 2) {
+			dev_type = ib_key_to_type(dev, v->code);
+			if (dev_type == NONE_TYPE_DEVICE)
+				continue;
+
+			spin_lock_irqsave(&ib_event_lock, flags);
+			ib_queue_trigger(dev, dev_type,
+					 create_uniq_id(EV_KEY, v->code, dev_type),
+					 v->value ? BOOSTER_ON : BOOSTER_OFF);
+			spin_unlock_irqrestore(&ib_event_lock, flags);
+		}
+	}
+
+	if (!contacts_changed || !dev->mt)
+		return;
+
+	for (i = 0; i < dev->mt->num_slots; i++)
+		if (input_mt_is_active(&dev->mt->slots[i]))
+			contacts++;
+
+	spin_lock_irqsave(&ib_event_lock, flags);
+	ib_update_contact(dev, TOUCH, contacts >= 1);
+	ib_update_contact(dev, MULTI_TOUCH, contacts >= 2);
+	spin_unlock_irqrestore(&ib_event_lock, flags);
 }
 
 void ib_auto_test(int type, int code, int val)

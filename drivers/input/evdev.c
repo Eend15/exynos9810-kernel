@@ -307,6 +307,10 @@ static void evdev_events(struct input_handle *handle,
 	struct evdev_client *client;
 	ktime_t ev_time[EV_CLK_MAX];
 
+#ifdef CONFIG_SEC_INPUT_BOOSTER
+	input_booster_events(handle->dev, vals, count);
+#endif
+
 	ev_time[EV_CLK_MONO] = ktime_get();
 	ev_time[EV_CLK_REAL] = ktime_mono_to_real(ev_time[EV_CLK_MONO]);
 	ev_time[EV_CLK_BOOT] = ktime_mono_to_any(ev_time[EV_CLK_MONO],
