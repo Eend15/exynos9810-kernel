@@ -35,6 +35,9 @@ extern bool dt2w_custom_tap_changed;
 extern bool gestures_enabled;
 bool scr_suspended(void);
 void vib_trigger(int value);
+/* UN1CA_SW_SINGLE_TAP: provided by the touch driver. */
+bool wg_single_tap_armed(void);
+void wg_report_single_tap(int x, int y);
 
 #endif	/* _LINUX_WAKE_GESTURES_H */
 

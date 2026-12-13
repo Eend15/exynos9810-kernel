@@ -3089,6 +3089,35 @@ static void sec_ts_input_close(struct input_dev *dev)
 }
 #endif
 
+#ifdef CONFIG_WAKE_GESTURES
+/* UN1CA_SW_SINGLE_TAP: wake_gestures detects a lone tap while dt2w keeps the
+ * chip in normal scan; report it exactly like the sponge single-tap gesture. */
+bool wg_single_tap_armed(void)
+{
+	struct sec_ts_data *ts = tsp_info;
+
+	return ts && ts->input_dev &&
+		(ts->lowpower_mode & SEC_TS_MODE_SPONGE_SINGLE_TAP);
+}
+
+void wg_report_single_tap(int x, int y)
+{
+	struct sec_ts_data *ts = tsp_info;
+
+	if (!wg_single_tap_armed())
+		return;
+
+	ts->scrub_id = SPONGE_EVENT_TYPE_SINGLE_TAP;
+	ts->scrub_x = x;
+	ts->scrub_y = y;
+	input_info(true, &ts->client->dev, "%s: SINGLE TAP: %d\n", __func__, ts->scrub_id);
+	input_report_key(ts->input_dev, KEY_BLACK_UI_GESTURE, 1);
+	input_sync(ts->input_dev);
+	input_report_key(ts->input_dev, KEY_BLACK_UI_GESTURE, 0);
+	input_sync(ts->input_dev);
+}
+#endif
+
 static int sec_ts_remove(struct i2c_client *client)
 {
 	struct sec_ts_data *ts = i2c_get_clientdata(client);

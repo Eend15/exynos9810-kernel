@@ -31,6 +31,7 @@
 #include <linux/workqueue.h>
 #include <linux/input.h>
 #include <linux/hrtimer.h>
+#include <linux/pm_wakeup.h>
 #include <asm-generic/cputime.h>
 
 /* Tuneables */
@@ -58,6 +59,8 @@
 #define DT2W_FEATHER_X		600
 #define DT2W_FEATHER_Y		300
 #define DT2W_TIME 		800
+/* UN1CA_SW_SINGLE_TAP: a tap with no second tap within this time is a single tap. */
+#define DT2W_SINGLE_TAP_MS	350
 
 /* Wake Gestures */
 #define SWEEP_TIMEOUT		300
@@ -67,7 +70,8 @@
 #define SWEEP_LEFT		0x02
 #define SWEEP_UP		0x04
 #define SWEEP_DOWN		0x08
-#define VIB_STRENGTH 		30
+/* UN1CA_DT2W_NO_VIB: stock double tap to wake does not vibrate. */
+#define VIB_STRENGTH 		0
 
 #define WAKE_GESTURES_ENABLED	1
 
@@ -111,6 +115,22 @@ static struct workqueue_struct *dt2w_input_wq;
 static struct work_struct s2w_input_work;
 static struct work_struct dt2w_input_work;
 
+/* UN1CA_SW_SINGLE_TAP: with dt2w on, input_close keeps the touch chip in normal
+ * scan, so its sponge single-tap gesture (AOD tap-to-show) never fires. A lone
+ * tap is detected here and handed to the touch driver as that gesture. */
+static struct delayed_work single_tap_work;
+static struct wakeup_source single_tap_ws;
+static int single_tap_x, single_tap_y;
+
+bool __weak wg_single_tap_armed(void)
+{
+	return false;
+}
+
+void __weak wg_report_single_tap(int x, int y)
+{
+}
+
 static bool is_suspended(void)
 {
 	return scr_suspended();
@@ -146,7 +166,8 @@ static void wake_presspwr(struct work_struct * wake_presspwr_work) {
 	msleep(WG_PWRKEY_DUR);
 	mutex_unlock(&pwrkeyworklock);
 
-	vib_trigger(vib_strength);
+	if (vib_strength)
+		vib_trigger(vib_strength);
 
 	return;
 }
@@ -222,7 +243,16 @@ static void detect_doubletap2wake(int x, int y, bool st)
 			}
 		}
 
+		if (touch_nr == 1 && wg_single_tap_armed()) {
+			single_tap_x = x;
+			single_tap_y = y;
+			__pm_wakeup_event(&single_tap_ws, DT2W_SINGLE_TAP_MS + 200);
+			mod_delayed_work_on(0, dt2w_input_wq, &single_tap_work,
+					msecs_to_jiffies(DT2W_SINGLE_TAP_MS));
+		}
+
 		if ((touch_nr >= dt2w_custom_tap)) {
+			cancel_delayed_work(&single_tap_work);
 			exec_count = false;
 #if (WAKE_GESTURES_ENABLED)
 			if (gestures_switch) {
@@ -434,6 +464,16 @@ static void s2w_input_callback(struct work_struct *unused)
 	return;
 }
 
+/* Runs on dt2w_input_wq like detect_doubletap2wake, so touch_nr is not racing. */
+static void single_tap_callback(struct work_struct *unused)
+{
+	if (is_suspended() && dt2w_switch && exec_count && touch_nr == 1) {
+		doubletap2wake_reset();
+		wg_report_single_tap(single_tap_x, single_tap_y);
+	}
+	__pm_relax(&single_tap_ws);
+}
+
 static void dt2w_input_callback(struct work_struct *unused)
 {
 
@@ -464,6 +504,11 @@ static void wg_input_event(struct input_handle *handle, unsigned int type,
 		doubletap2wake_reset();
 		return;
 	}
+
+	/* UN1CA_SW_SINGLE_TAP: a second press is on its way to a double tap; its
+	 * release may come late, so never report the first tap as a single tap. */
+	if (code == ABS_MT_TRACKING_ID && value != -1)
+		cancel_delayed_work(&single_tap_work);
 
 	if (code == ABS_MT_TRACKING_ID && value == -1) {
 		sweep2wake_reset();
@@ -749,6 +794,8 @@ static int __init wake_gestures_init(void)
 		return -EFAULT;
 	}
 	INIT_WORK(&dt2w_input_work, dt2w_input_callback);
+	INIT_DELAYED_WORK(&single_tap_work, single_tap_callback);
+	wakeup_source_init(&single_tap_ws, "wg_single_tap");
 		
 #if (WAKE_GESTURES_ENABLED)
 	gesture_dev = input_allocate_device();
@@ -814,6 +861,8 @@ static void __exit wake_gestures_exit(void)
 {
 	kobject_del(android_touch_kobj);
 	input_unregister_handler(&wg_input_handler);
+	cancel_delayed_work_sync(&single_tap_work);
+	wakeup_source_trash(&single_tap_ws);
 	destroy_workqueue(s2w_input_wq);
 	destroy_workqueue(dt2w_input_wq);
 	input_unregister_device(wake_dev);
