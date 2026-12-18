@@ -3205,9 +3205,24 @@ static inline int iocb_flags(struct file *file)
 	return res;
 }
 
+/*
+ * IOCB_* and RWF_* bits do not share values on this kernel, so they have
+ * to be translated. RWF_APPEND and RWF_NOWAIT do not exist here: a
+ * passthrough file is opened with the same O_APPEND as the FUSE file, and
+ * a non-blocking write simply blocks.
+ */
 static inline int iocb_to_rw_flags(int ifl, int iocb_mask)
 {
-	return ifl & iocb_mask;
+	int flags = 0;
+
+	ifl &= iocb_mask;
+	if (ifl & IOCB_HIPRI)
+		flags |= RWF_HIPRI;
+	if (ifl & IOCB_DSYNC)
+		flags |= RWF_DSYNC;
+	if (ifl & IOCB_SYNC)
+		flags |= RWF_SYNC;
+	return flags;
 }
 
 static inline ino_t parent_ino(struct dentry *dentry)
